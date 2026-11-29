@@ -32,6 +32,20 @@ for *.full.eval.log files, including in sub-directories):
         Scout:instruct:<eval_logs>/<scout instruct run> \
         Scout:kg_only:<eval_logs>/<scout kg_only run>
 
+For confirmatory scoring, also give each run's identity (testgeneval#127, layer
+3). Every scored log is then traced, through the source record run_evaluation.py
+writes beside it (<log>.source.json), to the prediction row it scored: the row
+must exist in the predictions file the record names, its samples must hash to
+what the log scored, and its "run" record (testgeneval#128) must match. The
+log's settings must match --source. If anything fails, nothing is written.
+Otherwise <out>.identity.json records the checked identity, the CSV's md5 and
+each instance's prompt tokens:
+    python3 scripts/usable_score.py --out scout.csv --k 5 \
+        --identity 'Scout:instruct:{"arm": "instruct", "num_samples": 5, ...}' \
+        --identity 'Scout:kg_only:{"arm": "kg_only", "num_samples": 5, ...}' \
+        --source '{"mutation_scope": "function", "timeout": 3600, "mutation_timeout": 7200, "skip_mutation": false, "num_samples": 5}' \
+        Scout:instruct:<dir> Scout:kg_only:<dir>
+
 Re-run the analysis from the CSV, anywhere:
     python3 scripts/usable_score.py --from-csv usable_score.csv --k 5
 
@@ -51,10 +65,13 @@ side. This is a description of logs, not the confirmatory analysis.
 import argparse
 import csv
 import glob
+import hashlib
+import json
 import os
 import random
 import re
 import statistics
+import sys
 from collections import Counter, defaultdict
 
 CONFIG = ">>>>> Tests config"
@@ -161,7 +178,9 @@ def read_log(path):
     return blocks, read_count(parts[0])
 
 
-def collect(specs, k):
+def collect(specs, k, used=None):
+    """used, if given, is filled with {(run, arm): {instance: log path}}, the
+    log each instance's samples were read from (for check_identity)."""
     rows, notes = [], []
     for spec in specs:
         run, arm, root = spec.split(":", 2)
@@ -178,6 +197,8 @@ def collect(specs, k):
             # A repeated log for one instance: keep the fuller one.
             if instance not in by_instance or len(blocks) > len(by_instance[instance][0]):
                 by_instance[instance] = (blocks, count)
+                if used is not None:
+                    used.setdefault((run, arm), {})[instance] = path
         notes.append(f"{run} {arm}: {len(paths)} logs, {len(by_instance)} instances ({root})")
         for instance, (blocks, count) in by_instance.items():
             base = {"run": run, "arm": arm, "instance": instance,
@@ -435,6 +456,131 @@ def analyse(rows, k, skipped=None):
         show("instances both arms pass", cond)
 
 
+# How run_evaluation.py names a log and records what it scored (log_source):
+# "<id>.<model>.full.eval.log", beside it "<log>.source.json".
+LOG_SUFFIX = ".full.eval.log"
+SOURCE_SUFFIX = ".source.json"
+
+
+def samples_sha256(samples):
+    """The hash run_evaluation.log_source records for a log's samples."""
+    return hashlib.sha256(json.dumps(samples, sort_keys=True).encode()).hexdigest()
+
+
+def log_model(path):
+    """The model name in a log's file name (ids hold no dot; model names may)."""
+    name = os.path.basename(path)
+    return name[len(name.partition(".")[0]) + 1:-len(LOG_SUFFIX)]
+
+
+def md5_of(path):
+    with open(path, "rb") as f:
+        return hashlib.md5(f.read()).hexdigest()
+
+
+def read_rows(path, cache):
+    """{(id, model): row} of a predictions file, read once."""
+    if path not in cache:
+        rows, dups = {}, []
+        with open(path) as f:
+            for line in f:
+                if line.strip():
+                    r = json.loads(line)
+                    key = (r.get("id"), r.get("model_name_or_path"))
+                    if key in rows:
+                        dups.append(key[0])
+                    rows[key] = r
+        cache[path] = (rows, dups)
+    return cache[path]
+
+
+def check_identity(used, want, source_want):
+    """Tie each scored log to the prediction row it scored, and that row to
+    the run it must belong to (testgeneval#127, layer 3).
+
+    used: {(run, arm): {instance: log path}}, from collect().
+    want: {(run, arm): {field: value}}, the fields of the row's "run" record
+          (testgeneval#128) every row of that run and arm must carry.
+    source_want: {field: value} every log's source record must carry: the
+          settings that change what is scored (mutation scope, timeouts).
+
+    For every log: its source record exists and has those settings; the
+    predictions file it names holds one row for its id and model; that row's
+    samples hash to what the log scored; the row's run record matches. Each
+    run and arm must show one identity, and the two arms of a run one model.
+    Returns (summary, prompt_tokens, problems); nothing is scored when
+    problems is not empty."""
+    problems, summary, tokens, cache = [], {}, {}, {}
+    for (run, arm), logs in sorted(used.items()):
+        if (run, arm) not in want:
+            problems.append(f"{run} {arm}: no --identity given for it")
+            continue
+        seen, models, preds = set(), set(), {}
+        for instance, path in sorted(logs.items()):
+            where = f"{run} {arm} {instance}"
+            try:
+                with open(path + SOURCE_SUFFIX) as f:
+                    source = json.load(f)
+            except (OSError, ValueError) as e:
+                problems.append(f"{where}: no readable source record ({type(e).__name__})")
+                continue
+            bad = [f"{k}: got {source.get(k)!r}, want {v!r}" for k, v in source_want.items()
+                   if source.get(k) != v]
+            if bad:
+                problems.append(f"{where}: log settings differ ({'; '.join(bad)})")
+            pred_path = source.get("predictions_path")
+            try:
+                rows, dups = read_rows(pred_path, cache)
+            except (OSError, TypeError, ValueError) as e:
+                problems.append(f"{where}: its predictions file {pred_path!r} cannot be read ({type(e).__name__})")
+                continue
+            if pred_path not in preds:
+                preds[pred_path] = md5_of(pred_path)
+            model = log_model(path)
+            models.add(model)
+            if instance in dups:
+                problems.append(f"{where}: {pred_path} has more than one row for it")
+            row = rows.get((instance, model))
+            if row is None:
+                problems.append(f"{where}: {pred_path} has no row for it under model {model}")
+                continue
+            if samples_sha256((row.get("preds") or {}).get("full")) != source.get("samples_sha256"):
+                problems.append(f"{where}: the log scored other samples than its row in {pred_path}")
+            got = row.get("run") or {}
+            bad = [f"{k}: got {got.get(k)!r}, want {v!r}" for k, v in want[(run, arm)].items() if got.get(k) != v]
+            if bad:
+                problems.append(f"{where}: run identity differs ({'; '.join(bad)})")
+            seen.add(json.dumps(got, sort_keys=True))
+            tokens.setdefault(run, {}).setdefault(arm, {})[instance] = \
+                ((row.get("sampling") or {}).get("full") or {}).get("prompt_tokens")
+        if len(seen) > 1:
+            problems.append(f"{run} {arm}: its logs come from {len(seen)} different run identities")
+        if len(models) > 1:
+            problems.append(f"{run} {arm}: its logs name {len(models)} models: {sorted(models)}")
+        summary.setdefault(run, {"arms": {}})["arms"][arm] = {
+            "model": next(iter(models)) if len(models) == 1 else sorted(models),
+            "identity": json.loads(next(iter(seen))) if len(seen) == 1 else None,
+            "logs_checked": len(logs),
+            "predictions_md5": preds,
+        }
+    for run, s in summary.items():
+        arm_models = {a["model"] for a in s["arms"].values() if isinstance(a["model"], str)}
+        if len(arm_models) > 1:
+            problems.append(f"{run}: its arms name different models: {sorted(arm_models)}")
+    return summary, tokens, problems
+
+
+def parse_identities(specs):
+    """--identity RUN:ARM:JSON, repeated -> {(run, arm): {field: value}}."""
+    want = {}
+    for spec in specs:
+        run, arm, text = spec.split(":", 2)
+        if arm not in ARMS:
+            raise SystemExit(f"--identity {spec}: arm must be one of {ARMS}")
+        want[(run, arm)] = json.loads(text)
+    return want
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -444,6 +590,15 @@ def main():
     ap.add_argument("--k", type=int, default=5, help="samples per instance (default 5)")
     ap.add_argument("--skipped", action="append", default=[], metavar="RUN:ARM:FILE",
                     help="a <predictions stem>.skipped.tsv from generation; repeat per file")
+    ap.add_argument("--identity", action="append", default=[], metavar="RUN:ARM:JSON",
+                    help="the run record every scored row of RUN's ARM must carry, as JSON "
+                         "(e.g. {\"arm\": \"kg_only\", \"num_samples\": 5, ...}); one per RUN:ARM. "
+                         "Given, every log is traced to the row it scored and checked, and "
+                         "nothing is written if any check fails")
+    ap.add_argument("--source", metavar="JSON",
+                    help="with --identity: the settings every log's source record must carry, "
+                         "e.g. {\"mutation_scope\": \"function\", \"timeout\": 3600, "
+                         "\"mutation_timeout\": 7200, \"skip_mutation\": false, \"num_samples\": 5}")
     args = ap.parse_args()
     skipped = read_skipped(args.skipped)
     if args.from_csv:
@@ -451,15 +606,44 @@ def main():
     else:
         if not args.runs or not args.out:
             ap.error("give RUN:ARM:DIR runs and --out, or --from-csv")
-        rows, notes = collect(args.runs, args.k)
+        if args.identity and not args.source:
+            ap.error("--identity needs --source")
+        used = {}
+        rows, notes = collect(args.runs, args.k, used)
         print("\n".join(notes))
         if not rows:
             raise SystemExit("No full-setting samples found.")
+        summary = tokens = None
+        if args.identity:
+            want = parse_identities(args.identity)
+            summary, tokens, problems = check_identity(used, want, json.loads(args.source))
+            if problems:
+                print(f"\nRun identity: {len(problems)} problem(s); nothing written.", file=sys.stderr)
+                for p in problems[:30]:
+                    print(f"  {p}", file=sys.stderr)
+                if len(problems) > 30:
+                    print(f"  ... and {len(problems) - 30} more", file=sys.stderr)
+                raise SystemExit(1)
+            print("\nRun identity: every scored log traced to its prediction row; all match.")
+            for run, s in summary.items():
+                for arm, a in sorted(s["arms"].items()):
+                    print(f"  {run} {arm}: {a['logs_checked']} logs, model {a['model']}, "
+                          f"{json.dumps(a['identity'], sort_keys=True)}")
+        else:
+            print("\nRun identity: NOT checked (no --identity). Not for confirmatory scoring.")
         with open(args.out, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=FIELDS)
             w.writeheader()
             w.writerows(rows)
         print(f"Wrote {args.out} ({len(rows)} samples)")
+        if summary is not None:
+            side = args.out + ".identity.json"
+            with open(side, "w") as f:
+                json.dump({"checked": True, "csv": os.path.basename(args.out),
+                           "csv_md5": md5_of(args.out), "k": args.k,
+                           "source": json.loads(args.source), "runs": summary,
+                           "prompt_tokens": tokens}, f, indent=1, sort_keys=True)
+            print(f"Wrote {side} (the checked identity, and each instance's prompt tokens)")
     analyse(rows, args.k, skipped)
 
 
