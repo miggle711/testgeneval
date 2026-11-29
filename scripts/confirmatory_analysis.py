@@ -17,6 +17,19 @@ development list matches the md5 recorded on #7; the breadth subset has no
 development ids and its weights file covers every repository in it with the
 subset's own sample sizes. Any failure stops the run.
 
+Each CSV must have the run identity usable_score.py checked for it beside it,
+<csv>.identity.json (usable_score.py --identity/--source, testgeneval#127
+layer 3): every scored log traced to the prediction row it scored, and that
+row's run record matched. It is tied to the CSV by md5, and its identity is
+printed with the model's results. --unchecked-identity skips this, for
+descriptive runs only, and the report says so. The prompt tokens recorded
+there feed the prompt-length diagnostic when --predictions is not given.
+
+The quality-token trade-off (fyp-paper#7 section 7, decided 29 Nov: no
+non-inferiority margin) is reported per model as the primary estimate, its full
+interval and kg_only's input-token saving over the instances that estimate
+uses, in the protocol's wording. No equivalence or non-inferiority is claimed.
+
 Models have one of two roles, each its own family for the Holm adjustment:
 main-study models (`--model`, run on every instance) and breadth models
 (`--breadth-model`, run on the breadth subset only).
@@ -674,8 +687,14 @@ def length_diagnostic(d, tokens):
     for t, x in enumerate(diff):
         groups[0 if x <= cuts[0] else 1 if x <= cuts[1] else 2].append(t)
     rho = spearman(diff, vals)
+    totals = {arm: sum(tokens[arm][i] for i in ids) for arm in ARMS}
     return {"pairs": len(ids), "analysed_instances": len(d), "missing_token_counts": missing,
             "mean_prompt_tokens": {arm: statistics.mean(tokens[arm][i] for i in ids) for arm in ARMS},
+            "total_prompt_tokens": totals,
+            # fyp-paper#7 section 7 (29 Nov): "kg_only used X% fewer input tokens on the paired
+            # instances", X from the totals over the instances the primary estimate uses.
+            "input_token_saving_percent": (100 * (1 - totals["kg_only"] / totals["instruct"])
+                                           if totals["instruct"] else None),
             "spearman_token_difference_vs_d": rho if rho is not None else "undefined (constant token difference or d)",
             "tertiles": [{"token_difference_range": [min(diff[t] for t in g), max(diff[t] for t in g)],
                           "instances": len(g), "mean_d": statistics.mean(vals[t] for t in g)}
@@ -703,6 +722,38 @@ def read_prompt_tokens(specs):
         out[(model, arm)] = got
     return out
 
+
+
+IDENTITY_SUFFIX = ".identity.json"
+
+
+def file_md5(path):
+    with open(path, "rb") as f:
+        return hashlib.md5(f.read()).hexdigest()
+
+
+def read_identity(name, path):
+    """The run identity usable_score.py checked for this CSV (testgeneval#127,
+    layer 3): every scored log traced to the prediction row it scored, and that
+    row's run record matched. Written beside the CSV as <csv>.identity.json,
+    tied to it by md5. Refused when missing, not checked, for another CSV, or
+    without both arms of this model's run."""
+    side = path + IDENTITY_SUFFIX
+    try:
+        with open(side) as f:
+            got = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"{name}: no readable {side} ({type(e).__name__}). Score the logs with "
+                         f"usable_score.py --identity ... --source ..., which writes it after checking "
+                         f"every log against its prediction row.")
+    if got.get("checked") is not True:
+        raise SystemExit(f"{side}: the identity was not checked")
+    if got.get("csv_md5") != file_md5(path):
+        raise SystemExit(f"{side} was written for another version of {path} (md5 differs)")
+    arms = ((got.get("runs") or {}).get(name) or {}).get("arms") or {}
+    if set(arms) != set(ARMS) or any(not a.get("identity") for a in arms.values()):
+        raise SystemExit(f"{side}: run {name!r} lacks a checked identity for both arms")
+    return got
 
 def holm_across(results):
     """Holm within each family: role x outcome, confirmatory population."""
@@ -745,9 +796,38 @@ def breadth(diffs, fates, subset, weights):
     return out
 
 
+
+def trade_off_sentence(r):
+    """fyp-paper#7 section 7 (decided 29 Nov): the estimate, the full paired
+    interval and the input-token saving, in the protocol's words. None unless
+    the primary estimate, its interval and the saving all exist. The saving is
+    over the instances with a token count in both arms; the report gives
+    their number next to it."""
+    pl = r.get("prompt_length") or {}
+    saving = pl.get("input_token_saving_percent")
+    v = r["populations"]["confirmatory"]["primary"]
+    ci = v.get("ci95_mean_d")
+    if saving is None or v.get("mean_d") is None or not ci or None in ci:
+        return None
+    lo, hi = ci
+    tail = (f"The interval is compatible with a loss of up to {-lo:.1f} points." if lo < 0
+            else "The interval includes no loss.")
+    amount = f"{saving:.1f}% fewer" if saving >= 0 else f"{-saving:.1f}% more"
+    return (f"For this model, kg_only used {amount} input tokens on the paired instances "
+            f"({pl['pairs']} of {pl['analysed_instances']} with token counts in both arms). The estimated "
+            f"difference in usable mutation score was {v['mean_d']:.1f} percentage points "
+            f"(95% CI [{lo:.1f}, {hi:.1f}]). {tail}")
+
 def report(results, cross, breadth_out):
     for r in results:
         print(f"\n######## {r['model']}  ({r['role']} model, k = {r['k']})")
+        ident = r.get("run_identity")
+        if isinstance(ident, dict):
+            for arm, a in sorted(ident["arms"].items()):
+                print(f"  run identity, {arm}: {a['logs_checked']} logs traced to their rows; model {a['model']}; "
+                      f"{json.dumps(a['identity'], sort_keys=True)}")
+        elif ident:
+            print(f"  run identity: {ident}")
         print(f"  eligible instances: {r['eligible']}; exclusions: {r['exclusions']}")
         print(f"  samples made unknown by the count rule: {r['samples_count_mismatch_unknown']}; "
               f"re-marked incomplete: {r['samples_flagged_incomplete']}; "
@@ -799,6 +879,9 @@ def report(results, cross, breadth_out):
                      f"n={loo['instances']} mean d={loo['mean_d']:.3f} p={loo['wilcoxon_p_unadjusted']:.3g} (unadjusted)"))
         if r.get("prompt_length"):
             print(f"    prompt length: {r['prompt_length']}")
+        sentence = trade_off_sentence(r)
+        if sentence:
+            print(f"  [quality-token trade-off, fyp-paper#7 section 7; no non-inferiority claim]\n    {sentence}")
     print(f"\nAcross main-study models (descriptive): {cross}")
     if breadth_out:
         print(f"\nBreadth subset (secondary): {breadth_out}")
@@ -820,6 +903,9 @@ def main(argv=None):
     ap.add_argument("--breadth-ids")
     ap.add_argument("--breadth-weights")
     ap.add_argument("--json")
+    ap.add_argument("--unchecked-identity", action="store_true",
+                    help="analyse CSVs without the run-identity check (<csv>.identity.json); "
+                         "the report says so. Never for the confirmatory analysis")
     ap.add_argument("--comparison-label", default="instruct",
                     help="name of the baseline arm in the report and JSON (bm25 for the BM25 comparison); "
                          "only for a single-model secondary run")
@@ -854,10 +940,16 @@ def main(argv=None):
             run = check_rows(rows, args.k, path)
             if run != name:
                 raise SystemExit(f"{path} holds run {run!r}, not {name!r}")
+            identity = None if args.unchecked_identity else read_identity(name, path)
             expected = expected_main if role == "main" else set(breadth_in[0])
             res, d, fate = analyse_model(name, rows, skipped, dev_ids, args.k, role, expected)
+            res["run_identity"] = (identity["runs"][name] if identity
+                                   else "NOT CHECKED (--unchecked-identity): not a confirmatory result")
             if any(m == name for m, _ in tokens):
                 res["prompt_length"] = length_diagnostic(d, {arm: tokens.get((name, arm), {}) for arm in ARMS})
+            elif identity and identity.get("prompt_tokens", {}).get(name):
+                # the prompt tokens of the very rows the logs scored, from the identity check
+                res["prompt_length"] = length_diagnostic(d, identity["prompt_tokens"][name])
             results.append(res); diffs[name] = d; fates[name] = fate
     holm_across(results)
     cross = across_models({m: d for m, d in diffs.items() if m in args_names(args.model)})

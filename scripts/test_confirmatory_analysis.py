@@ -502,8 +502,20 @@ class PromptLengthTest(unittest.TestCase):
             shutil.rmtree(dirname)
 
 
-class ComparisonLabelTest(unittest.TestCase):
-    """The BM25 comparison: one model's CSV, baseline arm relabelled (fyp-paper#7, 19 Nov)."""
+
+def write_identity(csv_path, name, tokens=None, **change):
+    """The <csv>.identity.json usable_score.py --identity writes after its check."""
+    arms = {arm: {"identity": {"arm": arm, "num_samples": 5}, "logs_checked": 1,
+                  "model": "m_t=0.8", "predictions_md5": {}} for arm in ca.ARMS}
+    side = {"checked": True, "csv": os.path.basename(csv_path), "csv_md5": ca.file_md5(csv_path),
+            "k": 5, "source": {}, "runs": {name: {"arms": arms}},
+            "prompt_tokens": {name: tokens} if tokens else {}}
+    side.update(change)
+    with open(csv_path + ca.IDENTITY_SUFFIX, "w") as f:
+        json.dump(side, f)
+
+class OneModelCSV(unittest.TestCase):
+    """One model's CSV, its identity beside it, and main() run on it."""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -518,6 +530,7 @@ class ComparisonLabelTest(unittest.TestCase):
         self.skipped = os.path.join(self.dir, "skipped.tsv")
         with open(self.skipped, "w") as f:
             f.write("id\treason\n" + iid("long") + "\tprompt_too_long\n")
+        write_identity(self.csv, "MB")
 
     def tearDown(self):
         shutil.rmtree(self.dir)
@@ -531,6 +544,10 @@ class ComparisonLabelTest(unittest.TestCase):
             ca.main(argv)
         with open(out_json) as f:
             return buf.getvalue(), json.load(f)
+
+
+class ComparisonLabelTest(OneModelCSV):
+    """The BM25 comparison: one model's CSV, baseline arm relabelled (fyp-paper#7, 19 Nov)."""
 
     def test_relabels_report_and_json_without_changing_numbers(self):
         text0, plain = self.run_main()
@@ -558,6 +575,81 @@ class ComparisonLabelTest(unittest.TestCase):
             self.run_main("--comparison-label", "bm25", "--breadth-ids", "x", "--breadth-weights", "y")
         with self.assertRaises(SystemExit):
             self.run_main("--comparison-label", "kg_only")
+
+
+class RunIdentityTest(OneModelCSV):
+    """testgeneval#127 layer 3: a model's CSV is analysed only with the identity
+    usable_score.py checked for it; fyp-paper#7 section 7 (29 Nov): the
+    quality-token trade-off reported as estimate, interval and saving."""
+
+    def test_a_csv_without_its_identity_is_refused(self):
+        os.remove(self.csv + ca.IDENTITY_SUFFIX)
+        with self.assertRaises(SystemExit) as e:
+            self.run_main()
+        self.assertIn("usable_score.py --identity", str(e.exception))
+
+    def test_an_identity_for_another_version_of_the_csv_is_refused(self):
+        with open(self.csv, "a") as f:
+            f.write("\n")
+        with self.assertRaises(SystemExit) as e:
+            self.run_main()
+        self.assertIn("md5 differs", str(e.exception))
+
+    def test_an_unchecked_or_one_arm_identity_is_refused(self):
+        write_identity(self.csv, "MB", checked=False)
+        with self.assertRaises(SystemExit):
+            self.run_main()
+        write_identity(self.csv, "OTHER")                  # no identity for run MB
+        with self.assertRaises(SystemExit):
+            self.run_main()
+
+    def test_unchecked_identity_is_labelled_in_the_report(self):
+        os.remove(self.csv + ca.IDENTITY_SUFFIX)
+        text, out = self.run_main("--unchecked-identity")
+        self.assertIn("NOT CHECKED", text)
+        self.assertIn("NOT CHECKED", out["models"][0]["run_identity"])
+
+    def test_checked_identity_and_its_tokens_reach_the_report(self):
+        ids = sorted({r["instance"] for r in build()[0]})
+        tokens = {"instruct": {i: 2000 for i in ids}, "kg_only": {i: 1500 for i in ids}}
+        write_identity(self.csv, "MB", tokens=tokens)
+        text, out = self.run_main()
+        m = out["models"][0]
+        self.assertEqual(m["run_identity"]["arms"]["kg_only"]["identity"]["arm"], "kg_only")
+        self.assertAlmostEqual(m["prompt_length"]["input_token_saving_percent"], 25.0)
+        self.assertIn("kg_only used 25.0% fewer input tokens on the paired instances", text)
+        self.assertIn("run identity, instruct: 1 logs traced", text)
+
+
+class TradeOffTest(unittest.TestCase):
+    @staticmethod
+    def result(mean_d, ci, saving, pairs=700, analysed=710):
+        return {"populations": {"confirmatory": {"primary": {"mean_d": mean_d, "ci95_mean_d": ci}}},
+                "prompt_length": {"input_token_saving_percent": saving, "pairs": pairs, "analysed_instances": analysed}}
+
+    def test_protocol_wording(self):
+        self.assertEqual(
+            ca.trade_off_sentence(self.result(-0.5, [-2.4, 1.3], 47.2)),
+            "For this model, kg_only used 47.2% fewer input tokens on the paired instances "
+            "(700 of 710 with token counts in both arms). The estimated difference in usable mutation "
+            "score was -0.5 percentage points (95% CI [-2.4, 1.3]). "
+            "The interval is compatible with a loss of up to 2.4 points.")
+
+    def test_no_loss_in_the_interval_and_more_tokens(self):
+        s = ca.trade_off_sentence(self.result(3.0, [0.5, 5.5], -4.0))
+        self.assertIn("4.0% more input tokens", s)
+        self.assertIn("The interval includes no loss.", s)
+
+    def test_nothing_without_the_saving_or_the_interval(self):
+        self.assertIsNone(ca.trade_off_sentence(self.result(1.0, [0.0, 2.0], None)))
+        self.assertIsNone(ca.trade_off_sentence(self.result(1.0, None, 10.0)))
+
+    def test_saving_from_totals(self):
+        d = {f"i{n}": 0.0 for n in range(4)}
+        tokens = {"instruct": {f"i{n}": 1000 for n in range(4)}, "kg_only": {f"i{n}": 500 + 100 * n for n in range(4)}}
+        out = ca.length_diagnostic(d, tokens)
+        self.assertEqual(out["total_prompt_tokens"], {"instruct": 4000, "kg_only": 2600})
+        self.assertAlmostEqual(out["input_token_saving_percent"], 35.0)
 
 
 if __name__ == "__main__":
