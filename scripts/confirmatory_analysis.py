@@ -23,7 +23,10 @@ layer 3): every scored log traced to the prediction row it scored, and that
 row's run record matched. It is tied to the CSV by md5, and its identity is
 printed with the model's results. --unchecked-identity skips this, for
 descriptive runs only, and the report says so. The prompt tokens recorded
-there feed the prompt-length diagnostic when --predictions is not given.
+there feed the prompt-length diagnostic: with a checked identity they are the
+only source, and --predictions is refused for that model, since a predictions
+file is not tied to the rows the logs scored. --predictions is for runs
+analysed with --unchecked-identity.
 
 The quality-token trade-off (fyp-paper#7 section 7, decided 29 Nov: no
 non-inferiority margin) is reported per model as the primary estimate, its full
@@ -121,7 +124,8 @@ the output; none is a route to the headline claim):
      and the mean d with its bootstrap interval. No p-values.
   e. Leave one repository out: the primary analysis without each repository
      in turn (unadjusted; shows whether one repository drives the result).
-  f. Prompt length (`--predictions`, predictions written since
+  f. Prompt length (from the checked identity; `--predictions` only with
+     --unchecked-identity. Predictions written since
      testgeneval#154 record the server's prompt_tokens once per request): the
      rank correlation between the arms' prompt-token difference and d, and
      mean d by tertile of that difference, with the number of pairs and the
@@ -947,6 +951,14 @@ def main(argv=None):
             res, d, fate = analyse_model(name, rows, skipped, dev_ids, args.k, role, expected)
             res["run_identity"] = (identity["runs"][name] if identity
                                    else "NOT CHECKED (--unchecked-identity): not a confirmatory result")
+            if identity and any(m == name for m, _ in tokens):
+                # A --predictions file is not tied to the checked identity (the logs were scored
+                # from evaluation shards, so no md5 of a merged file would match); the identity
+                # already holds the prompt tokens of the very rows the logs scored.
+                raise SystemExit(f"--predictions {name}:...: not allowed with a checked run identity. "
+                                 f"The prompt-length diagnostic takes {name}'s prompt tokens from "
+                                 f"{path}{IDENTITY_SUFFIX}, the rows its logs scored; drop --predictions "
+                                 f"for {name} (it is only for runs analysed with --unchecked-identity).")
             if any(m == name for m, _ in tokens):
                 res["prompt_length"] = length_diagnostic(d, {arm: tokens.get((name, arm), {}) for arm in ARMS})
             elif identity and identity.get("prompt_tokens", {}).get(name):

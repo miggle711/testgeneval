@@ -635,6 +635,28 @@ class RunIdentityTest(OneModelCSV):
         self.assertIn("kg_only used 25.0% fewer input tokens on the paired instances", text)
         self.assertIn("run identity, instruct: 1 logs traced", text)
 
+    def write_predictions(self, arm, prompt_tokens):
+        path = os.path.join(self.dir, f"{arm}.jsonl")
+        with open(path, "w") as f:
+            for i in sorted({r["instance"] for r in build()[0]}):
+                f.write(json.dumps({"id": i, "sampling": {"full": {"prompt_tokens": prompt_tokens}}}) + "\n")
+        return path
+
+    def test_predictions_are_refused_with_a_checked_identity(self):
+        # miggle711's review of #153: a --predictions file is not tied to the checked identity
+        p = self.write_predictions("kg_only", 100)
+        with self.assertRaises(SystemExit) as e:
+            self.run_main("--predictions", f"MB:kg_only:{p}")
+        self.assertIn("not allowed with a checked run identity", str(e.exception))
+
+    def test_predictions_still_feed_an_unchecked_run(self):
+        os.remove(self.csv + ca.IDENTITY_SUFFIX)
+        a = self.write_predictions("instruct", 2000)
+        b = self.write_predictions("kg_only", 1000)
+        text, out = self.run_main("--unchecked-identity", "--predictions", f"MB:instruct:{a}",
+                                  "--predictions", f"MB:kg_only:{b}")
+        self.assertAlmostEqual(out["models"][0]["prompt_length"]["input_token_saving_percent"], 50.0)
+
 
 class TradeOffTest(unittest.TestCase):
     @staticmethod
