@@ -4,6 +4,7 @@ import contextlib
 import csv
 import importlib.util
 import io
+import json
 import os
 import shutil
 import sys
@@ -486,6 +487,153 @@ class TestSkippedInstances(unittest.TestCase):
     def test_without_skipped_nothing_is_counted_under_rule_4(self):
         report = self.report()
         self.assertNotIn(usable_score.RULE4, report)
+
+
+class TestRunIdentity(unittest.TestCase):
+    """testgeneval#127, layer 3: every scored log is traced, through the source
+    record run_evaluation.py writes beside it, to the prediction row it scored,
+    and that row's run record is checked. The records here are written by the
+    harness's own record_log_sources, so the check reads the real format."""
+
+    MODEL = "model_t=0.8"
+    A, B = "django__django-11111-1", "django__django-22222-2"
+    SOURCE = {"mutation_scope": "function", "timeout": 3600, "mutation_timeout": 7200,
+              "skip_mutation": False, "num_samples": 2}
+
+    def identity(self, arm):
+        return {"arm": arm, "num_samples": 2, "temperature": 0.8, "no_imports": arm == "instruct",
+                "kg_prompts_md5": "aaa", "testgeneval_commit": "c0ffee"}
+
+    def setUp(self):
+        import run_evaluation
+        self.harness = run_evaluation
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        env = {"MUTATION_SCOPE": "function", "MUTATION_TIMEOUT": "7200"}
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in saved.items()])
+        self.pred = {}
+        for n, arm in enumerate(usable_score.ARMS):
+            rows = [{"id": i, "instance_id": i.rsplit("-", 1)[0], "model_name_or_path": self.MODEL,
+                     "preds": {"full": [f"def test_{arm}_{i}_{s}(): pass" for s in range(2)]},
+                     "run": self.identity(arm),
+                     "sampling": {"full": {"prompt_tokens": 1000 * (n + 1) + j}}}
+                    for j, i in enumerate((self.A, self.B))]
+            self.write_run(arm, rows)
+
+    def write_run(self, arm, rows, model=None):
+        pred = os.path.join(self.tmp, f"{arm}.jsonl")
+        with open(pred, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        self.pred[arm] = pred
+        log_dir = os.path.join(self.tmp, "logs", arm)
+        os.makedirs(log_dir, exist_ok=True)
+        self.harness.record_log_sources(rows, log_dir, False, pred, timeout=3600)
+        for r in rows:
+            with open(self.harness._log_path(log_dir, r, "full"), "w") as f:
+                f.write("Task Metadata:\n" + TESTS_CONFIG.join(["", scored(50.0, 4, 4), scored(25.0, 4, 4)]))
+
+    def check(self, want=None, source=None):
+        used = {}
+        usable_score.collect([f"M:{arm}:{os.path.join(self.tmp, 'logs', arm)}" for arm in usable_score.ARMS],
+                             2, used)
+        want = want or {("M", arm): self.identity(arm) for arm in usable_score.ARMS}
+        return usable_score.check_identity(used, want, source or self.SOURCE)
+
+    def read_rows(self, arm):
+        with open(self.pred[arm]) as f:
+            return [json.loads(l) for l in f]
+
+    def rewrite_rows(self, arm, change):
+        rows = self.read_rows(arm)
+        for r in rows:
+            change(r)
+        with open(self.pred[arm], "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+
+    def test_matching_run_passes_and_reports_identity_and_tokens(self):
+        summary, tokens, problems = self.check()
+        self.assertEqual(problems, [])
+        self.assertEqual(summary["M"]["arms"]["kg_only"]["identity"], self.identity("kg_only"))
+        self.assertEqual(summary["M"]["arms"]["instruct"]["logs_checked"], 2)
+        self.assertEqual(tokens["M"]["instruct"], {self.A: 1000, self.B: 1001})
+        self.assertEqual(tokens["M"]["kg_only"], {self.A: 2000, self.B: 2001})
+
+    def test_a_row_from_another_run_is_refused(self):
+        self.rewrite_rows("kg_only", lambda r: r["run"].update(kg_prompts_md5="bbb"))
+        problems = self.check()[2]
+        self.assertTrue(any("kg_prompts_md5: got 'bbb', want 'aaa'" in p for p in problems), problems)
+
+    def test_the_arm_given_on_the_command_line_must_be_the_rows_arm(self):
+        # Directories swapped by hand: kg_only's logs scored as instruct.
+        want = {("M", "instruct"): self.identity("kg_only"), ("M", "kg_only"): self.identity("instruct")}
+        problems = self.check(want=want)[2]
+        self.assertTrue(any("arm: got 'instruct', want 'kg_only'" in p for p in problems), problems)
+
+    def test_a_log_of_other_samples_is_refused(self):
+        # The predictions file was regenerated after evaluation.
+        self.rewrite_rows("instruct", lambda r: r["preds"]["full"].reverse())
+        problems = self.check()[2]
+        self.assertEqual(sum("scored other samples" in p for p in problems), 2, problems)
+
+    def test_a_log_without_a_source_record_is_refused(self):
+        log = self.harness._log_path(os.path.join(self.tmp, "logs", "kg_only"),
+                                     {"id": self.B, "model_name_or_path": self.MODEL}, "full")
+        os.remove(log + usable_score.SOURCE_SUFFIX)
+        problems = self.check()[2]
+        self.assertEqual(problems, [f"M kg_only {self.B}: no readable source record (FileNotFoundError)"])
+
+    def test_log_settings_must_match(self):
+        problems = self.check(source={**self.SOURCE, "mutation_timeout": 3600})[2]
+        self.assertEqual(sum("mutation_timeout: got 7200, want 3600" in p for p in problems), 4, problems)
+
+    def test_a_missing_identity_is_a_problem_not_a_pass(self):
+        problems = self.check(want={("M", "instruct"): self.identity("instruct")})[2]
+        self.assertEqual(problems, ["M kg_only: no --identity given for it"])
+
+    def test_the_arms_of_a_run_must_name_one_model(self):
+        rows = self.read_rows("kg_only")
+        shutil.rmtree(os.path.join(self.tmp, "logs", "kg_only"))
+        for r in rows:
+            r["model_name_or_path"] = "other_t=0.8"
+        self.write_run("kg_only", rows)
+        problems = self.check()[2]
+        self.assertTrue(any("arms name different models" in p for p in problems), problems)
+
+    def identity_args(self):
+        args = []
+        for arm in usable_score.ARMS:
+            args += ["--identity", f"M:{arm}:{json.dumps(self.identity(arm))}"]
+        return args + ["--source", json.dumps(self.SOURCE)]
+
+    def specs(self):
+        return [f"M:{arm}:{os.path.join(self.tmp, 'logs', arm)}" for arm in usable_score.ARMS]
+
+    def test_main_writes_the_checked_identity_beside_the_csv(self):
+        out = os.path.join(self.tmp, "s.csv")
+        text = run_main("--out", out, "--k", "2", *self.identity_args(), *self.specs())
+        self.assertIn("every scored log traced to its prediction row", text)
+        with open(out + ".identity.json") as f:
+            side = json.load(f)
+        self.assertTrue(side["checked"])
+        self.assertEqual(side["csv_md5"], usable_score.md5_of(out))
+        self.assertEqual(side["prompt_tokens"]["M"]["kg_only"][self.A], 2000)
+
+    def test_main_writes_nothing_when_a_check_fails(self):
+        self.rewrite_rows("kg_only", lambda r: r["run"].update(testgeneval_commit="dirty"))
+        out = os.path.join(self.tmp, "s.csv")
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            run_main("--out", out, "--k", "2", *self.identity_args(), *self.specs())
+        self.assertIn("testgeneval_commit", err.getvalue())
+        self.assertFalse(os.path.exists(out))
+        self.assertFalse(os.path.exists(out + ".identity.json"))
+
+    def test_without_identity_the_output_says_it_was_not_checked(self):
+        text = run_main("--out", os.path.join(self.tmp, "s.csv"), "--k", "2", *self.specs())
+        self.assertIn("NOT checked", text)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "s.csv.identity.json")))
 
 
 if __name__ == "__main__":
