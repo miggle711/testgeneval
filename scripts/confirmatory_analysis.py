@@ -456,7 +456,9 @@ def analyse_model(model, rows, skipped, dev_ids, k, role="main", expected=None):
                 if m is None:
                     unknown += 1
                     continue
-                d[i] = m["kg_only"] - m["instruct"]
+                # Scores are rounded decimals from the logs, so means of them carry float noise in the last
+                # bits; without rounding, a tie on paper splits and a zero is not dropped.
+                d[i] = round(m["kg_only"] - m["instruct"], 9)
             vals = [d[i] for i in sorted(d)]
             w = wilcoxon(vals)
             pop[variant] = {"instances": len(vals), "dropped_unknown": unknown,

@@ -195,6 +195,21 @@ class AnalyseModelTest(unittest.TestCase):
         self.assertEqual(allp["primary"]["instances"], 10)
         self.assertGreater(conf["primary"]["mean_d"], allp["primary"]["mean_d"])
 
+    def test_a_difference_that_ties_on_paper_is_one_value(self):
+        # Scores are rounded decimals read from the logs, so means of them differ in the
+        # last bits. Three instances where kg_only is exactly 5.55 points above instruct
+        # must give one difference value, or the exact test sees the wrong ties.
+        pairs = [([75.0, 33.33, 85.71, 0.0, 25.0], [80.55, 38.88, 91.26, 5.55, 30.55]),
+                 ([25.0, 75.0, 0.0, 50.0, 0.0], [30.55, 80.55, 5.55, 55.55, 5.55]),
+                 ([0.0, 85.71, 0.0, 50.0, 0.0], [5.55, 91.26, 5.55, 55.55, 5.55])]
+        rows = []
+        for n, (in_scores, kg_scores) in enumerate(pairs):
+            rows += instance(f"tie{n}", kg_scores, in_scores)
+        _, d, _ = ca.analyse_model("M", rows, {}, set(), 5)
+        self.assertEqual(len(d), 3)
+        self.assertEqual(len(set(d.values())), 1)
+        self.assertEqual(ca.wilcoxon(list(d.values()))["n"], 3)
+
     def test_pass_at_k(self):
         rows, skipped = build()
         res, *_ = ca.analyse_model("M", rows, skipped, DEV, 5)
