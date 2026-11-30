@@ -13,9 +13,11 @@ class KGOnlyPrompt:
     in a separate repo/environment) instead of code_src/test_src.
 
     Targets TestGenEval's `full` setting only -- generate a complete test
-    file from scratch, given only the seed function's KG-derived
-    structural context (its own source, callers/callees/siblings,
-    existing tests already linked to it) instead of the whole code file.
+    file from scratch, given the target function's source and the
+    repository context the KG selects for it (callers, callees, sibling
+    methods, related classes as an outline, module constants it uses) in
+    place of the whole code file. Existing test source is excluded from that context (the
+    rebuilt prompts pass a leak check: fyp-paper#7 section 8).
     No test content of any kind is shown to either arm under `full`, so
     this is a fair comparison to instruct's `full`-setting prompt on the
     test side; the completion settings (first/last/extra) are out of
