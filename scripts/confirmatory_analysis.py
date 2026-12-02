@@ -454,7 +454,7 @@ def analyse_model(model, rows, skipped, dev_ids, k, role="main", expected=None):
                           ("all_including_development", list(eligible))):
         pop = {}
         for variant in ("primary", "unknown_as_zero", "timeout_unknown"):
-            d, unknown = {}, 0
+            d, unknown, by_arm = {}, 0, {arm: [] for arm in ARMS}
             for i in ids:
                 m = instance_means(eligible[i], variant, k)
                 if m is None:
@@ -463,11 +463,16 @@ def analyse_model(model, rows, skipped, dev_ids, k, role="main", expected=None):
                 # Scores are rounded decimals from the logs, so means of them carry float noise in the last
                 # bits; without rounding, a tie on paper splits and a zero is not dropped.
                 d[i] = round(m["kg_only"] - m["instruct"], 9)
+                for arm in ARMS:
+                    by_arm[arm].append(m[arm])
             vals = [d[i] for i in sorted(d)]
             w = wilcoxon(vals)
             pop[variant] = {"instances": len(vals), "dropped_unknown": unknown,
                             "mean_d": statistics.mean(vals) if vals else None,
-                            "ci95_mean_d": boot_mean_ci(vals), "wilcoxon": w}
+                            "ci95_mean_d": boot_mean_ci(vals), "wilcoxon": w,
+                            # descriptive: each arm's mean over the same paired instances (30 Nov+;
+                            # their difference is mean_d up to the rounding above)
+                            "mean_by_arm": {arm: statistics.mean(v) if v else None for arm, v in by_arm.items()}}
             if variant == "primary":
                 diffs[pop_name] = d
         # filtered pass@k (any known pass) and pass@1 (complete case)
@@ -851,6 +856,9 @@ def report(results, cross, breadth_out):
                       f"mean d={v['mean_d'] if v['mean_d'] is None else round(v['mean_d'], 3)} "
                       f"bootstrap CI={v['ci95_mean_d']} | Wilcoxon signed-rank p={w['p']:.4g} "
                       f"({w['method']}) rank-biserial r={w['r']:.3f}")
+                a = v.get("mean_by_arm") or {}
+                if all(a.get(arm) is not None for arm in ARMS):
+                    print(f"    {'':16} arm means: " + ", ".join(f"{arm} {a[arm]:.2f}" for arm in ARMS))
             f = pop["filtered_pass_at_k"]
             print(f"    filtered pass@k n={f['instances']} (dropped {f['dropped_unknown']}) instruct={f['instruct']} kg_only={f['kg_only']} "
                   f"McNemar p={f['mcnemar_p']:.4g} discordant={f['discordant']}")
