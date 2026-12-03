@@ -11,7 +11,7 @@ One row per main model, in the order the analysis lists them:
 Breadth models are left out: their estimates are weighted by repository and reported apart (#7 section 7).
 
 Usage:
-  python3 scripts/plot_primary.py --results results.json --out primary.pdf [--population confirmatory]
+  python3 scripts/plot_primary.py --results results.json --out primary.pdf
 Needs matplotlib.
 """
 
@@ -26,13 +26,14 @@ MUTED = "#6b6b6b"
 GRID = "#e6e6e6"
 
 
-def rows_from(results, population="confirmatory"):
+def rows_from(results):
     """[(model, instruct mean, kg_only mean, d, [lo, hi] or None, holm significant or None, saving % or None, n)]"""
     out = []
     for m in results.get("models", []):
         if m.get("role", "main") != "main":
             continue
-        pop = (m.get("populations") or {}).get(population) or {}
+        # Holm is only computed for the confirmatory population, so no other one can be drawn
+        pop = (m.get("populations") or {}).get("confirmatory") or {}
         p = pop.get("primary") or {}
         arms = p.get("mean_by_arm") or {}
         holm = ((pop.get("holm") or {}).get("primary") or {}).get("significant")
@@ -111,12 +112,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--results", required=True, help="confirmatory_analysis.py --json output")
     ap.add_argument("--out", required=True, help="figure file (.pdf for the paper, .png to look at)")
-    ap.add_argument("--population", default="confirmatory",
-                    choices=("confirmatory", "all_including_development"))
     ap.add_argument("--title")
     args = ap.parse_args(argv)
     with open(args.results) as f:
-        rows = rows_from(json.load(f), args.population)
+        rows = rows_from(json.load(f))
     plot(rows, args.out, args.title)
     for r in rows:
         print(f"{r[0]}: instruct {r[1]}, kg_only {r[2]}, d {r[3]}, CI {r[4]}, Holm {r[5]}, saving {r[6]}, n {r[7]}")

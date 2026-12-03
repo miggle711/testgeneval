@@ -470,8 +470,8 @@ def analyse_model(model, rows, skipped, dev_ids, k, role="main", expected=None):
             pop[variant] = {"instances": len(vals), "dropped_unknown": unknown,
                             "mean_d": statistics.mean(vals) if vals else None,
                             "ci95_mean_d": boot_mean_ci(vals), "wilcoxon": w,
-                            # descriptive: each arm's mean over the same paired instances (30 Nov+;
-                            # their difference is mean_d up to the rounding above)
+                            # descriptive: each arm's mean over the same paired instances (their
+                            # difference is mean_d up to the rounding above)
                             "mean_by_arm": {arm: statistics.mean(v) if v else None for arm, v in by_arm.items()}}
             if variant == "primary":
                 diffs[pop_name] = d
