@@ -210,6 +210,20 @@ class AnalyseModelTest(unittest.TestCase):
         self.assertEqual(len(set(d.values())), 1)
         self.assertEqual(ca.wilcoxon(list(d.values()))["n"], 3)
 
+    def test_each_arms_mean_is_over_the_same_paired_instances(self):
+        # Descriptive arm means: the mean over the instances in mean_d, so their difference is mean_d.
+        pairs = [([10.0] * 5, [30.0] * 5), ([20.0] * 5, [20.0] * 5), ([60.0] * 5, [40.0] * 5)]
+        rows = []
+        for n, (in_scores, kg_scores) in enumerate(pairs):
+            rows += instance(f"arm{n}", kg_scores, in_scores)
+        res, _, _ = ca.analyse_model("M", rows, {}, set(), 5)
+        p = res["populations"]["confirmatory"]["primary"]
+        self.assertEqual(p["mean_by_arm"], {"instruct": 30.0, "kg_only": 30.0})
+        self.assertAlmostEqual(p["mean_by_arm"]["kg_only"] - p["mean_by_arm"]["instruct"], p["mean_d"])
+        rows += instance("unknown", [None] * 5, [50.0] * 5)     # dropped from both arms, not from one
+        res, _, _ = ca.analyse_model("M", rows, {}, set(), 5)
+        self.assertEqual(res["populations"]["confirmatory"]["primary"]["mean_by_arm"]["instruct"], 30.0)
+
     def test_pass_at_k(self):
         rows, skipped = build()
         res, *_ = ca.analyse_model("M", rows, skipped, DEV, 5)
