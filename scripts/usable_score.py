@@ -8,7 +8,8 @@ mutation testing, so a lower pass rate counts against an arm:
   score     the filtered suite passed when run together and target-function
             mutation finished: the sample's FunctionMutationLOG
   zero      no test passed alone, the filtered suite failed when run together,
-            or it hung past the test time limit: 0
+            it hung past the test time limit, or it passed without executing
+            the target's file (so no target mutant can be killed): 0
   unknown   mutation was cut short or killed, the harness errored, or the
             sample is missing from the log: not a result (see variants below)
 
@@ -83,6 +84,11 @@ UNFILTERED_PASSED = ">>>>> Unfiltered Tests Passed"
 UNFILTERED_FAILED = ">>>>> Unfiltered Tests Failed"
 STARTED = "Running mutation testing"
 NO_RANGE = "FunctionMutationFAIL: no target function range"
+# The harness skips mutation when the code file is missing from the passing
+# suite's coverage data (swebench_docker/context_manager.py): the tests never
+# executed it. Not its other CoverageFAIL lines (no coverage.json written, a
+# harness step timed out), which are failures of the harness, not the tests.
+NOT_EXECUTED = "not found in coverage data"
 # The per-instance count, written before the first sample. Each log line is
 # "<prefix> <message> \n" and these messages start with a newline, so they
 # begin a line of their own.
@@ -131,6 +137,10 @@ def classify(block):
         return out("unknown_cut_off")
 
     if STARTED not in block:
+        if NOT_EXECUTED in block:
+            # fyp-paper#7 deviation log, item 6: a suite that never runs the
+            # target's file kills none of its mutants.
+            return out("zero_target_not_executed")
         return out("unknown_no_mutation" if ended else "unknown_cut_off")
     if NO_RANGE in block:
         return out("target_unresolved")
