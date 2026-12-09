@@ -44,8 +44,10 @@ Per model, on instances present in both arms:
   2. Sample scores (section 4). A sample whose FunctionMutationTotal differs
      from its instance's TargetMutantCount is unknown (a different mutant set;
      testgeneval#133). Primary: an instance with any unknown sample in either
-     arm is left out for that model; sensitivity: unknown scored 0; and a
-     second sensitivity scoring a test-command timeout as unknown, not 0.
+     arm is left out for that model; sensitivity: unknown scored 0; a
+     second sensitivity scoring a test-command timeout as unknown, not 0; and
+     a third scoring a passing suite that never ran the target's file as
+     unknown, not 0 (fyp-paper#7 deviation log, item 6).
   3. Populations: the confirmatory set is every eligible instance outside the
      151 development instances (`--dev-ids`); all eligible instances are
      reported in addition, labelled as including the development set.
@@ -314,10 +316,17 @@ def apply_count_rule(rows):
     return changed
 
 
+VARIANTS = ("primary", "unknown_as_zero", "timeout_unknown", "not_executed_unknown")
+
+
 def sample_value(r, variant):
     """primary: as usable_score's `known`; timeout_unknown: a test-command
-    timeout is unknown instead of 0; unknown_as_zero: every unknown is 0."""
+    timeout is unknown instead of 0; not_executed_unknown: a passing suite
+    that never ran the target's file is unknown instead of 0, the rule before
+    fyp-paper#7 deviation item 6; unknown_as_zero: every unknown is 0."""
     if variant == "timeout_unknown" and r["outcome"] == "zero_test_timeout":
+        return None
+    if variant == "not_executed_unknown" and r["outcome"] == "zero_target_not_executed":
         return None
     return us.value(r, "unknown_as_zero" if variant == "unknown_as_zero" else "known")
 
@@ -453,7 +462,7 @@ def analyse_model(model, rows, skipped, dev_ids, k, role="main", expected=None):
     for pop_name, ids in (("confirmatory", [i for i in eligible if i not in dev_ids]),
                           ("all_including_development", list(eligible))):
         pop = {}
-        for variant in ("primary", "unknown_as_zero", "timeout_unknown"):
+        for variant in VARIANTS:
             d, unknown, by_arm = {}, 0, {arm: [] for arm in ARMS}
             for i in ids:
                 m = instance_means(eligible[i], variant, k)
@@ -849,16 +858,16 @@ def report(results, cross, breadth_out):
         for pop_name, pop in r["populations"].items():
             label = f"  ({CONFIRMATORY_LABEL})" if pop_name == "confirmatory" else "  (descriptive, includes the development set)"
             print(f"  [{pop_name}]{label}")
-            for variant in ("primary", "unknown_as_zero", "timeout_unknown"):
+            for variant in VARIANTS:
                 v = pop[variant]
                 w = v["wilcoxon"]
-                print(f"    {variant:16} n={v['instances']:4} (dropped {v['dropped_unknown']}) "
+                print(f"    {variant:20} n={v['instances']:4} (dropped {v['dropped_unknown']}) "
                       f"mean d={v['mean_d'] if v['mean_d'] is None else round(v['mean_d'], 3)} "
                       f"bootstrap CI={v['ci95_mean_d']} | Wilcoxon signed-rank p={w['p']:.4g} "
                       f"({w['method']}) rank-biserial r={w['r']:.3f}")
                 a = v.get("mean_by_arm") or {}
                 if all(a.get(arm) is not None for arm in ARMS):
-                    print(f"    {'':16} arm means: " + ", ".join(f"{arm} {a[arm]:.2f}" for arm in ARMS))
+                    print(f"    {'':20} arm means: " + ", ".join(f"{arm} {a[arm]:.2f}" for arm in ARMS))
             f = pop["filtered_pass_at_k"]
             print(f"    filtered pass@k n={f['instances']} (dropped {f['dropped_unknown']}) instruct={f['instruct']} kg_only={f['kg_only']} "
                   f"McNemar p={f['mcnemar_p']:.4g} discordant={f['discordant']}")
