@@ -195,6 +195,23 @@ class AnalyseModelTest(unittest.TestCase):
         self.assertEqual(allp["primary"]["instances"], 10)
         self.assertGreater(conf["primary"]["mean_d"], allp["primary"]["mean_d"])
 
+    def test_a_suite_that_never_ran_the_target_scores_0_and_is_unknown_in_its_own_sensitivity(self):
+        # fyp-paper#7 deviation log, item 6: 0 in the primary analysis; the rule before it
+        # (unknown) is reported as a sensitivity analysis of its own.
+        rows = []
+        for n in range(6):
+            rows += instance(f"good{n}", [60] * 5, [50] * 5)
+        rows += instance("notexec", [60] * 5, [50] * 5,
+                         {("kg_only", 1): {"outcome": "zero_target_not_executed", "passed": 1}})
+        res, d, _ = ca.analyse_model("M", rows, {}, DEV, 5)
+        conf = res["populations"]["confirmatory"]
+        self.assertEqual(conf["primary"]["instances"], 7)
+        self.assertAlmostEqual(d[iid("notexec")], 48 - 50)
+        self.assertEqual(conf["not_executed_unknown"]["instances"], 6)
+        self.assertEqual(conf["not_executed_unknown"]["dropped_unknown"], 1)
+        self.assertEqual(conf["timeout_unknown"]["instances"], 7)
+        self.assertEqual(conf["unknown_as_zero"]["instances"], 7)
+
     def test_a_difference_that_ties_on_paper_is_one_value(self):
         # Scores are rounded decimals read from the logs, so means of them differ in the
         # last bits. Three instances where kg_only is exactly 5.55 points above instruct
