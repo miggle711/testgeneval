@@ -197,8 +197,34 @@ class TestClassify(unittest.TestCase):
         )
 
     def test_passing_sample_with_no_mutation_run_is_unknown(self):
-        # As with --skip_mutation, or when the file is missing from the coverage data.
+        # As with --skip_mutation.
         self.assertEqual(self.outcome(passing(started=False)), "unknown_no_mutation")
+
+    def test_passing_suite_that_never_executed_the_target_file_scores_zero(self):
+        def covfail(reason, ended=True):
+            messages = ["TestsTime: 12.3", f"\n{TESTS_PASSED}\n",
+                        f"\nCoverageFAIL:django/x.py {reason}\n"]
+            if ended:
+                messages += [f"\n{ANY_TESTS_PASSED}\n", "Test script run successful",
+                             UNFILTERED_TESTS_PASSED]
+            return block(*messages)
+
+        # The file is absent from the coverage data: the tests never ran it.
+        self.assertEqual(self.outcome(covfail("not found in coverage data")),
+                         "zero_target_not_executed")
+        # Decided by the harness's line, even if the log stops after it.
+        self.assertEqual(self.outcome(covfail("not found in coverage data", ended=False)),
+                         "zero_target_not_executed")
+        self.assertEqual(usable_score.value(
+            {"outcome": "zero_target_not_executed", "func_score": None}, "known"), 0.0)
+        # The harness's own coverage failures stay unknown.
+        self.assertEqual(self.outcome(covfail("no coverage.json written")), "unknown_no_mutation")
+        self.assertEqual(self.outcome(covfail("harness step timed out after 600s: coverage json")),
+                         "unknown_no_mutation")
+        self.assertEqual(self.outcome(covfail("no coverage.json written", ended=False)),
+                         "unknown_cut_off")
+        # A sample whose mutation started is decided by its mutation lines, not by this.
+        self.assertEqual(self.outcome(scored(50.0, 4, 4) + "not found in coverage data"), "score")
 
     def test_logs_written_before_function_mutation_total_existed(self):
         whole = ["\nMutationNum: 153", "\nMutationLOG: 19.6%", "\nMutationUncertainty: 3.1"]
