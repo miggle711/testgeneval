@@ -135,6 +135,18 @@ the output; none is a route to the headline claim):
      difference is constant. An association only: it cannot separate useful
      structure from context selection, difficulty or repository effects.
 
+Post hoc sensitivity, stale seeds (fyp-paper#7 deviation log item 7, decided
+14 Dec 2026 after four models' scores were seen; `--stale-seed-ids`): in 93
+instances the kg_only prompt kept the pre-patch source of at least one target
+the prompt builder could not find in the post-patch file, so there the arms
+differ in the target code's version as well as in the context. For each
+main-study model: the primary estimate on the confirmatory population with
+those ids removed from both arms, under the same scoring, eligibility and
+exclusion rules: the paired count, how many listed ids were removed, the mean d
+and its 95% bootstrap interval, next to the primary's. Never Holm-adjusted and
+reported whichever way it turns out. The list is the frozen prompt build's
+(md5 and count checked, like `--dev-ids`).
+
 Standard library only, so it runs in any environment; usable_score.py from the
 same folder.
 
@@ -143,7 +155,8 @@ Usage:
         --model Scout:scout_usable_score.csv --skipped Scout:instruct:<file> ... \\
         [--breadth-model Gemma:gemma_usable_score.csv ...] \\
         [--breadth-ids breadth_ids.txt --breadth-weights breadth_ids.weights.tsv] \\
-        [--predictions Scout:instruct:<predictions.jsonl> ...] [--json results.json]
+        [--predictions Scout:instruct:<predictions.jsonl> ...] [--json results.json] \\
+        [--stale-seed-ids stale_seed_ids.txt]
 
 The BM25 comparison (fyp-paper#7, decision of 19 Nov) is a separate run of this
 script: usable_score.py scores the BM25 arm's logs in the baseline position and
@@ -182,6 +195,10 @@ SEED = 0
 EXACT_MAX_N = 50
 DEV_MD5 = "0093dd887fa0d3a221e847fe82af476c"   # pilot_dev_ids.txt, recorded on #7, 12 Nov
 DEV_N = 151
+# rebuild/stale_seed_ids.txt: the 93 ids of the frozen prompt build's stale-seed list
+# (slurm-rebuild-prompts-62961768.out), recorded on fyp-paper#7, deviation log item 7, 14 Dec
+STALE_SEED_MD5 = "d298f954bbd294084fa602a512865201"
+STALE_SEED_N = 93
 ROLES = ("main", "breadth")
 SCORE_MAX = 100.0          # FunctionMutationLOG is a percentage
 GRID = (0.0, 25.0, 50.0, 75.0, 100.0)
@@ -402,6 +419,34 @@ def read_dev_ids(path, expected_md5=DEV_MD5):
     if len(ids) != DEV_N:
         raise SystemExit(f"{path}: {len(ids)} ids, expected {DEV_N}")
     return ids
+
+
+def read_stale_seed_ids(path, expected_md5=STALE_SEED_MD5, expected_n=STALE_SEED_N):
+    """The stale-seed ids recorded on #7 (deviation log item 7), checked by md5 and count."""
+    with open(path, "rb") as f:
+        data = f.read()
+    got = hashlib.md5(data).hexdigest()
+    if got != expected_md5:
+        raise SystemExit(f"{path}: md5 {got}, not the stale-seed list recorded on #7 ({expected_md5})")
+    ids = {l.strip() for l in data.decode().splitlines() if l.strip()}
+    if len(ids) != expected_n:
+        raise SystemExit(f"{path}: {len(ids)} ids, expected {expected_n}")
+    return ids
+
+
+def without_ids(d, ids):
+    """Post hoc sensitivity: the primary estimate with `ids` removed from both
+    arms. `d` is the primary analysis's per-instance differences on the
+    confirmatory population, so scoring, eligibility and exclusions are the
+    primary's; only the listed ids go. Descriptive: never Holm-adjusted."""
+    kept = [d[i] for i in sorted(d) if i not in ids]
+    return {"primary_instances": len(d),
+            "primary_mean_d": statistics.mean(d.values()) if d else None,
+            "primary_ci95_mean_d": boot_mean_ci([d[i] for i in sorted(d)]),
+            "removed": sum(i in ids for i in d),
+            "instances": len(kept),
+            "mean_d": statistics.mean(kept) if kept else None,
+            "ci95_mean_d": boot_mean_ci(kept)}
 
 
 def read_breadth(ids_path, weights_path, dev_ids):
@@ -902,6 +947,15 @@ def report(results, cross, breadth_out):
                      f"n={loo['instances']} mean d={loo['mean_d']:.3f} p={loo['wilcoxon_p_unadjusted']:.3g} (unadjusted)"))
         if r.get("prompt_length"):
             print(f"    prompt length: {r['prompt_length']}")
+        s = r.get("posthoc_without_stale_seeds")
+        if s:
+            fmt = lambda v: "-" if v is None else f"{v:.3f}"
+            print("  [post hoc sensitivity, fyp-paper#7 deviation log item 7: confirmatory, primary scoring, "
+                  "without the stale-seed instances in both arms; not Holm-adjusted]")
+            print(f"    primary:              n={s['primary_instances']:4} mean d={fmt(s['primary_mean_d'])} "
+                  f"bootstrap CI={s['primary_ci95_mean_d']}")
+            print(f"    without stale seeds:  n={s['instances']:4} (removed {s['removed']}) "
+                  f"mean d={fmt(s['mean_d'])} bootstrap CI={s['ci95_mean_d']}")
         sentence = trade_off_sentence(r)
         if sentence:
             print(f"  [quality-token trade-off, fyp-paper#7 section 7; no non-inferiority claim]\n    {sentence}")
@@ -926,6 +980,9 @@ def main(argv=None):
     ap.add_argument("--breadth-ids")
     ap.add_argument("--breadth-weights")
     ap.add_argument("--json")
+    ap.add_argument("--stale-seed-ids",
+                    help="the frozen prompt build's stale-seed ids (fyp-paper#7 deviation log item 7; md5 and "
+                         "count checked): adds the post hoc sensitivity without them for each main-study model")
     ap.add_argument("--unchecked-identity", action="store_true",
                     help="analyse CSVs without the run-identity check (<csv>.identity.json); "
                          "the report says so. Never for the confirmatory analysis")
@@ -947,6 +1004,7 @@ def main(argv=None):
 
     dev_ids = read_dev_ids(args.dev_ids)
     breadth_in = read_breadth(args.breadth_ids, args.breadth_weights, dev_ids) if args.breadth_ids else None
+    stale = read_stale_seed_ids(args.stale_seed_ids) if args.stale_seed_ids else None
     skipped = us.read_skipped(args.skipped)
     tokens = read_prompt_tokens(args.predictions)
     expected_main = None
@@ -981,6 +1039,8 @@ def main(argv=None):
             elif identity and identity.get("prompt_tokens", {}).get(name):
                 # the prompt tokens of the very rows the logs scored, from the identity check
                 res["prompt_length"] = length_diagnostic(d, identity["prompt_tokens"][name])
+            if stale is not None and role == "main":
+                res["posthoc_without_stale_seeds"] = without_ids(d, stale)
             results.append(res); diffs[name] = d; fates[name] = fate
     holm_across(results)
     cross = across_models({m: d for m, d in diffs.items() if m in args_names(args.model)})
