@@ -722,3 +722,67 @@ class TradeOffTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaleSeedTest(OneModelCSV):
+    """Post hoc sensitivity without the stale-seed instances (fyp-paper#7 deviation log item 7)."""
+
+    # timeout and good0 are in the primary analysis; long (rule 4), dev0 (development) and
+    # harness (an unknown sample) are not, so listing them removes nothing more
+    LISTED = {iid("timeout"), iid("good0"), iid("long"), iid("dev0"), iid("harness")}
+
+    def run_with_list(self, ids=None):
+        with mock.patch.object(ca, "read_stale_seed_ids", return_value=self.LISTED if ids is None else ids):
+            return self.run_main("--stale-seed-ids", "unused")
+
+    def test_removes_listed_ids_from_both_arms_by_hand(self):
+        text, out = self.run_with_list()
+        s = out["models"][0]["posthoc_without_stale_seeds"]
+        # primary: good0..7 at +10 and timeout at +20 (instruct's timed-out sample scores 0)
+        self.assertEqual(s["primary_instances"], 9)
+        self.assertAlmostEqual(s["primary_mean_d"], 100 / 9)
+        self.assertEqual(s["removed"], 2)
+        self.assertEqual(s["instances"], 7)
+        self.assertAlmostEqual(s["mean_d"], 10.0)
+        self.assertEqual(s["ci95_mean_d"], [10.0, 10.0])
+        self.assertIn("post hoc sensitivity", text)
+        self.assertIn("removed 2", text)
+
+    def test_primary_and_holm_are_unchanged(self):
+        _, plain = self.run_main()
+        _, with_list = self.run_with_list()
+        m = dict(with_list["models"][0])
+        del m["posthoc_without_stale_seeds"]
+        self.assertEqual(m, plain["models"][0])
+        self.assertNotIn("posthoc_without_stale_seeds", plain["models"][0])
+        s = with_list["models"][0]["posthoc_without_stale_seeds"]
+        primary = plain["models"][0]["populations"]["confirmatory"]["primary"]
+        self.assertEqual(s["primary_instances"], primary["instances"])
+        self.assertAlmostEqual(s["primary_mean_d"], primary["mean_d"])
+        self.assertEqual(s["primary_ci95_mean_d"], primary["ci95_mean_d"])
+
+    def test_nothing_listed_in_the_population_changes_nothing(self):
+        _, out = self.run_with_list({iid("long"), iid("dev0")})
+        s = out["models"][0]["posthoc_without_stale_seeds"]
+        self.assertEqual((s["removed"], s["instances"]), (0, s["primary_instances"]))
+        self.assertAlmostEqual(s["mean_d"], s["primary_mean_d"])
+
+    def test_without_ids_edge_cases(self):
+        self.assertEqual(ca.without_ids({}, {"a"})["mean_d"], None)
+        r = ca.without_ids({"a": 1.0, "b": 3.0}, {"a"})
+        self.assertEqual((r["removed"], r["instances"], r["mean_d"], r["ci95_mean_d"]), (1, 1, 3.0, None))
+
+    def test_list_md5_and_size(self):
+        ids = "".join(f"django__django-{i}-1\n" for i in range(93))
+        path = os.path.join(self.dir, "stale.txt")
+        with open(path, "w") as f:
+            f.write(ids)
+        md5 = hashlib.md5(ids.encode()).hexdigest()
+        self.assertEqual(len(ca.read_stale_seed_ids(path, md5)), 93)
+        with self.assertRaises(SystemExit):
+            ca.read_stale_seed_ids(path)                  # not the recorded list
+        with self.assertRaises(SystemExit):
+            ca.read_stale_seed_ids(path, md5, 94)         # wrong count
+
+    def test_the_recorded_md5_and_count(self):
+        self.assertEqual((ca.STALE_SEED_MD5, ca.STALE_SEED_N), ("d298f954bbd294084fa602a512865201", 93))
