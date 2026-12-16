@@ -201,8 +201,15 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TestIdentity(tus.TestRunIdentity):
-    """The run-identity check is usable_score's, reached through this script's main."""
+class TestIdentity(unittest.TestCase):
+    """The run-identity check is usable_score's, reached through this script's main. The
+    fixture is test_usable_score's, without re-running its tests here."""
+
+    MODEL, A, B, SOURCE = (tus.TestRunIdentity.MODEL, tus.TestRunIdentity.A,
+                           tus.TestRunIdentity.B, tus.TestRunIdentity.SOURCE)
+    identity = tus.TestRunIdentity.identity
+    setUp = tus.TestRunIdentity.setUp
+    write_run = tus.TestRunIdentity.write_run
 
     def main_args(self, kg_identity):
         out = os.path.join(self.tmp, "w.csv")
