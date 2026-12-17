@@ -26,7 +26,10 @@ Each sample gets two whole-file values, coverage and mutation, each "score" (mea
             harness writes `MutationLOG` after a timeout too, from the mutants that finished
             (cr-rate's estimate), so a number alone is not a finished measurement: it is
             unknown (mutation incomplete). Not started, or no `MutationLOG`: unknown.
-  unknown   a sample usable_score.py calls unknown is unknown for both values.
+  unknown   the suite never passed and usable_score.py calls the sample unknown (a harness
+            error, or the log was cut off): unknown for both values. A passing sample whose
+            function score alone is unknown (FunctionMutationFAIL) keeps its whole-file
+            values, which come from lines that step does not write.
 
 Fixed before any whole-file coverage or mutation value was seen (written 17 Dec 2026):
 

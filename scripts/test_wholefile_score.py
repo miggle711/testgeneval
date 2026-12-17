@@ -94,6 +94,12 @@ class TestClassifyFile(unittest.TestCase):
     def test_mutation_started_but_nothing_logged_is_unknown(self):
         self.assertEqual(both(whole_file())[1], ("unknown_mutation_killed", None))
 
+    def test_a_failed_function_score_does_not_make_the_whole_file_values_unknown(self):
+        block = whole_file("\nMutationNum: 40", "\nMutationLOG: 72.5%",
+                           "\nFunctionMutationFAIL: subprocess exited 1, boom\n")
+        self.assertEqual(outcome(block), "unknown_function_score_failed")
+        self.assertEqual(both(block), (("score", 61.5), ("score", 72.5)))
+
 
 def row(arm, instance, sample, cov_o, cov, mut_o, mut, passed=1):
     return {"run": "M", "arm": arm, "instance": instance, "repo": instance.rsplit("-", 2)[0],
